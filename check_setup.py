@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 PROVIDER_NEEDS = {
     "anthropic": (["ANTHROPIC_API_KEY"], []),
     "openai": (["OPENAI_API_KEY"], ["openai"]),
+    "ollama": ([], []),
     "bedrock": ([], ["boto3"]),
     "claude-cli": ([], []),
     "codex-cli": ([], []),

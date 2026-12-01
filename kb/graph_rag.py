@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import re
 from collections import deque
+from itertools import chain
 from functools import lru_cache
 
 from . import llm
@@ -43,9 +44,23 @@ def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
          (match whole words; for single-word labels require length >= 4 to avoid noise),
       2. the pages of the top-`k_pages` BM25 chunks for the question ("page:<slug>").
     """
-    g = g or graph()
-    # Part 6 — TODO: label match in the question + BM25 page seeds
-    raise NotImplementedError("TODO(Part 6): label match in the question + BM25 page seeds")
+    g = graph() if g is None else g
+    query = canon(question)
+    found = []
+    for node, data in g.nodes(data=True):
+        if not node.startswith(("sym:", "ent:")):
+            continue
+        label = canon(data.get("label", ""))
+        if label and (" " in label or len(label) >= 4):
+            if re.search(r"(?<!\w)" + re.escape(label) + r"(?!\w)", query):
+                found.append((label, node))
+    ordered = [node for _, node in sorted(found, key=lambda item: (-len(item[0]), item[1]))]
+    retriever = get_retriever()
+    for i, _ in retriever.bm25.top(tokenize(question), k_pages):
+        node = f"page:{retriever.chunks[i]['slug']}"
+        if node in g:
+            ordered.append(node)
+    return list(dict.fromkeys(ordered))
 
 
 # --------------------------------------------------------------------------- expand
@@ -55,8 +70,29 @@ def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
     A node with total degree > HUB_DEGREE may be reached but is not expanded further
     (seeds are always expanded). Returns (visited nodes, list of traversed edges as
     (u, v, data) tuples, each edge once)."""
-    # Part 6 — TODO: BFS over in+out edges with relation filter and hub cut-off
-    raise NotImplementedError("TODO(Part 6): BFS over in+out edges with relation filter and hub cut-off")
+    roots = list(dict.fromkeys(node for node in start if node in g))
+    seeds_set = set(roots)
+    visited = seeds_set.copy()
+    queue = deque((node, 0) for node in roots)
+    edges = []
+    seen_edges = set()
+    while queue:
+        node, depth = queue.popleft()
+        if depth >= hops or (node not in seeds_set and g.degree(node) > HUB_DEGREE):
+            continue
+        incident = chain(g.out_edges(node, keys=True, data=True), g.in_edges(node, keys=True, data=True))
+        for head, tail, key, edge in incident:
+            if edge.get("relation") in SKIP_RELATIONS:
+                continue
+            identity = (head, tail, key)
+            if identity not in seen_edges:
+                edges.append((head, tail, edge))
+                seen_edges.add(identity)
+            neighbor = tail if head == node else head
+            if neighbor not in visited:
+                visited.add(neighbor)
+                queue.append((neighbor, depth + 1))
+    return visited, edges
 
 
 # --------------------------------------------------------------------------- textualize
@@ -77,8 +113,34 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
       cite them, keep MAX_PAGES, and add the best BM25 chunk *from that page* for the question.
       Format passages as "[slug] text" so generate() can cite them.
     """
-    # Part 6 — TODO: rank + format facts, then attach one passage per top page
-    raise NotImplementedError("TODO(Part 6): rank + format facts, then attach one passage per top page")
+    tokens = tokenize(question)
+    keywords = set(tokens)
+    facts = [(u, v, d) for u, v, d in edges
+             if d.get("layer") == "llm" or d.get("relation") in {"RELATED", "LINKS_TO", "MENTIONS"}]
+    facts.sort(key=lambda row: -_edge_score(row[2], keywords, g, row[0], row[1]))
+    citations = {}
+    lines = []
+    for u, v, data in facts[:MAX_FACTS]:
+        source = data.get("source") or (u[5:] if u.startswith("page:") else "")
+        citation = f"  [{source}]" if source else ""
+        if source:
+            citations[source] = citations.get(source, 0) + 1
+        evidence = data.get("evidence")
+        quote = f' "{evidence}"' if evidence else ""
+        lines.append(f"{_label(g, u)} -[{data['relation']}]-> {_label(g, v)}{citation}{quote}")
+
+    best_chunks = {}
+    if reached := {node[5:] for node in nodes if node.startswith("page:")}:
+        retriever = get_retriever()
+        scores = retriever.bm25.scores(tokens)
+        for chunk, score in zip(retriever.chunks, scores):
+            slug = chunk["slug"]
+            if slug in reached and (slug not in best_chunks or score > best_chunks[slug][0]):
+                best_chunks[slug] = (score, chunk["text"])
+    pages = sorted(best_chunks, key=lambda slug: (-citations.get(slug, 0), -best_chunks[slug][0], slug))[:MAX_PAGES]
+    passages = [f"[{slug}] {best_chunks[slug][1]}" for slug in pages]
+    context = "\n\n".join(part for part in ("\n".join(lines), "\n\n".join(passages)) if part)
+    return context, list(dict.fromkeys([*pages, *(slug for slug in citations if f"page:{slug}" in g)]))
 
 
 # --------------------------------------------------------------------------- answer
@@ -89,9 +151,10 @@ def answer(question: str, hops: int = 2, hybrid: bool = False) -> dict:
     nodes, edges = expand(g, start, hops)
     context, pages = textualize(g, question, nodes, edges)
     if hybrid:
-        extra = [c for c in get_retriever().search(question, 4) if c["slug"] not in pages]
+        extra = [c for c in get_retriever().search(question, 4)
+                 if f"[{c['slug']}] {c['text']}" not in context]
         context += "\n\n" + "\n\n".join(f"[{c['slug']}] {c['text']}" for c in extra)
-        pages += list(dict.fromkeys(c["slug"] for c in extra))
+        pages = list(dict.fromkeys([*pages, *(c["slug"] for c in extra)]))
     return {"answer": generate(question, context), "pages": pages, "seeds": start[:10],
             "subgraph": {"nodes": len(nodes), "edges": len(edges)},
             "context_tokens": llm.approx_tokens(context)}

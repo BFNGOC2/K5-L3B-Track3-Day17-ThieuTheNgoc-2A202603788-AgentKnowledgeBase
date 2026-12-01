@@ -21,7 +21,7 @@ def _load_dotenv() -> None:
     env = ROOT / ".env"
     if not env.exists():
         return
-    for line in env.read_text().splitlines():
+    for line in env.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -38,7 +38,7 @@ def _load_dotenv() -> None:
 
 _load_dotenv()
 
-# LLM_PROVIDER: anthropic | bedrock | openai (any OpenAI-compatible endpoint) | claude-cli | codex-cli | stub
+# LLM_PROVIDER: anthropic | bedrock | openai | ollama | claude-cli | codex-cli | stub
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "anthropic").lower()
 MODEL_STRONG = os.getenv("MODEL_STRONG", "claude-sonnet-5-5")   # answer, extraction, compile
 MODEL_FAST = os.getenv("MODEL_FAST", "claude-haiku-5-5")        # judge, tagging, seeding

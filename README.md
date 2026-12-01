@@ -118,6 +118,7 @@ Provider (`LLM_PROVIDER` trong `.env`):
 | `anthropic` (mặc định) | `ANTHROPIC_API_KEY` |
 | `bedrock` | `AWS_BEARER_TOKEN_BEDROCK` hoặc AWS credentials, `pip install boto3` |
 | `openai` | `OPENAI_API_KEY`, tuỳ chọn `OPENAI_BASE_URL` (vLLM, Ollama, OpenRouter… đều được) |
+| `ollama` | Ollama đang chạy và model đã cài, không cần API key. Đặt `MODEL_STRONG`, `MODEL_FAST` và tuỳ chọn `OLLAMA_BASE_URL` (mặc định `http://127.0.0.1:11434`). |
 | `stub` | Không gọi mạng; chỉ dùng cho test |
 
 Hai tầng model: `MODEL_STRONG` (trả lời, trích triple, biên dịch wiki, chấm điểm) và `MODEL_FAST` (judge retrieval, ghi chú trang). **Mọi lệnh gọi LLM được cache** trong `out/cache/llm_cache.jsonl`: chạy lại miễn phí, cache hit vẫn báo latency gốc. `WORKERS` điều khiển số lời gọi song song.

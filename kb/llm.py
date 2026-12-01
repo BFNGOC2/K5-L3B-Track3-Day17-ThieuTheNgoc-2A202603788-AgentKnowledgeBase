@@ -7,6 +7,7 @@ Providers (LLM_PROVIDER in .env):
   anthropic  - Anthropic Messages API (ANTHROPIC_API_KEY, optional ANTHROPIC_BASE_URL)
   bedrock    - AWS Bedrock Converse (AWS_BEARER_TOKEN_BEDROCK or normal AWS creds, AWS_REGION)
   openai     - any OpenAI-compatible endpoint (OPENAI_API_KEY, optional OPENAI_BASE_URL)
+  ollama     - local Ollama API (OLLAMA_BASE_URL; no API key)
   claude-cli - local `claude -p` (instructor dry runs; slow, no exact token counts)
   codex-cli  - local `codex exec` (instructor dry runs; slow, no exact token counts)
   stub       - deterministic fake used by tests/test_offline.py
@@ -114,16 +115,17 @@ def approx_tokens(text: str) -> int:
 # --------------------------------------------------------------------------- cache
 def _load_cache() -> dict[str, dict]:
     global _cache
-    if _cache is None:
-        _cache = {}
-        if _CACHE_FILE.exists():
-            for line in _CACHE_FILE.read_text().splitlines():
-                try:
-                    row = json.loads(line)
-                    _cache[row["key"]] = row
-                except (json.JSONDecodeError, KeyError):
-                    continue
-    return _cache
+    with _lock:
+        if _cache is None:
+            _cache = {}
+            if _CACHE_FILE.exists():
+                for line in _CACHE_FILE.read_text(encoding="utf-8").splitlines():
+                    try:
+                        row = json.loads(line)
+                        _cache[row["key"]] = row
+                    except (json.JSONDecodeError, KeyError):
+                        continue
+        return _cache
 
 
 def _cache_key(model: str, system: str, prompt: str, max_tokens: int) -> str:
@@ -180,6 +182,32 @@ def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str,
     return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
 
 
+def _ollama(model: str, system: str, prompt: str, max_tokens: int,
+            response_shape: str | None) -> tuple[str, int, int]:
+    base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    if response_shape == "array":
+        schema = {"type": "array", "items": {"type": "object"}}
+    elif response_shape == "object":
+        schema = "json"
+    else:
+        schema = {"type": "object", "properties": {"answer": {"type": "string"}},
+                  "required": ["answer"], "additionalProperties": False}
+        system += '\nReturn a JSON object whose "answer" field contains only your final response.'
+    payload = {
+        "model": model, "stream": False, "think": False, "format": schema,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        "options": {"num_predict": max_tokens, "temperature": 0.15, "seed": 42},
+    }
+    req = urllib.request.Request(f"{base}/api/chat", data=json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=180) as response:
+        result = json.load(response)
+    content = result["message"]["content"]
+    if response_shape is None:
+        content = json.loads(content)["answer"]
+    return content, result.get("prompt_eval_count", 0), result.get("eval_count", 0)
+
+
 def _claude_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
     # The CLI has no temperature/max_tokens flags; token counts are approximated.
     # --system-prompt replaces Claude Code's coding-agent prompt: without it the model, given no
@@ -221,17 +249,18 @@ def _stub(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, i
     return text, approx_tokens(system + prompt), approx_tokens(text)
 
 
-_PROVIDERS = {"anthropic": _anthropic, "bedrock": _bedrock, "openai": _openai,
+_PROVIDERS = {"anthropic": _anthropic, "bedrock": _bedrock, "openai": _openai, "ollama": _ollama,
               "claude-cli": _claude_cli, "codex-cli": _codex_cli, "stub": _stub}
 
 
 # ---------------------------------------------------------------------------- API
 def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = "strong",
-         max_tokens: int = 1024, use_cache: bool = True) -> str:
+         max_tokens: int = 1024, use_cache: bool = True, response_shape: str | None = None) -> str:
     """Single-turn completion. `tier` is 'strong' or 'fast' (see .env)."""
     provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).lower()
     model = config.MODEL_STRONG if tier == "strong" else config.MODEL_FAST
-    key = _cache_key(f"{provider}:{model}", system, prompt, max_tokens)
+    cache_provider = f"ollama:structured:{response_shape}" if provider == "ollama" else provider
+    key = _cache_key(f"{cache_provider}:{model}", system, prompt, max_tokens)
     cache = _load_cache()
     use_cache = use_cache and os.getenv("LLM_NO_CACHE", "") != "1"
     u = usage()
@@ -250,7 +279,10 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
     t0 = time.time()
     for attempt in range(4):
         try:
-            text, tin, tout = fn(model, system, prompt, max_tokens)
+            if provider == "ollama":
+                text, tin, tout = _ollama(model, system, prompt, max_tokens, response_shape)
+            else:
+                text, tin, tout = fn(model, system, prompt, max_tokens)
             break
         except Exception as exc:  # retry transient errors with backoff
             if attempt == 3 or provider == "stub":
@@ -269,23 +301,17 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
         with _lock:
             cache[key] = row
-            with _CACHE_FILE.open("a") as f:
+            with _CACHE_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return text
 
 
 def parse_json(text: str, default=None):
     """Extract the first JSON object/array from an LLM reply (models love prose and fences)."""
-    text = re.sub(r"```(?:json)?", "", text)
-    starts = [i for i in (text.find("["), text.find("{")) if i != -1]
-    if not starts:
-        return default
-    start = min(starts)
-    closer = "]" if text[start] == "[" else "}"
-    end = text.rfind(closer)
-    if end > start:
+    decoder = json.JSONDecoder()
+    for marker in re.finditer(r"[\[{]", text):
         try:
-            return json.loads(text[start:end + 1])
+            return decoder.raw_decode(text, marker.start())[0]
         except json.JSONDecodeError:
-            pass
+            continue
     return default
